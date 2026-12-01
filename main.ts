@@ -46,5 +46,9 @@ const P = {
   "minPieceLamports": 2000000
 };
 
-const strategy = createStrategy(P);
-await runBot({ onBatch: (state, batch) => strategy.onBatch(state, batch) });
+async function startSprintBot(): Promise<void> {
+  const strategy = createStrategy(P);
+  await runBot({ onBatch: (state, batch) => strategy.onBatch(state, batch) });
+}
+
+await startSprintBot();

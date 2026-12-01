@@ -192,6 +192,119 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   return q - (q * FEE_BPS + BPS - 1n) / BPS;
 }
 
+/** Shared price threshold for the partial and full take-profit checks. */
+function isTakeProfitHit(value: bigint, basis: bigint, profitBps: number): boolean {
+  return value * BPS >= basis * (BPS + BigInt(profitBps));
+}
+
+/** The caller selects the stop threshold according to whether TP1 was taken. */
+function isStopLossHit(value: bigint, basis: bigint, stopLossBps: bigint): boolean {
+  return value * BPS <= basis * (BPS - stopLossBps);
+}
+
+/** A trailing stop must first arm, then fall far enough from the best value. */
+function isTrailingStopHit(
+  value: bigint,
+  basis: bigint,
+  best: bigint,
+  trailArmBps: number,
+  trailBps: number,
+): boolean {
+  return best * BPS >= basis * (BPS + BigInt(trailArmBps)) && value * BPS <= best * (BPS - BigInt(trailBps));
+}
+
+/** Holding time is measured from the recorded opening slot. */
+function isMaxHoldExpired(
+  slot: number,
+  openedSlot: number,
+  maxHold: number,
+): boolean {
+  return slot - openedSlot >= maxHold;
+}
+
+/** Only a creator sale first observed after entry triggers this exit. */
+function hasCreatorSoldAfterEntry(
+  exitOnDevSell: boolean,
+  devSold: boolean,
+  devSoldAtOpen: boolean,
+): boolean {
+  return exitOnDevSell && devSold && !devSoldAtOpen;
+}
+
+/** Staleness follows the most recent trade slot, independently of entry time. */
+function isCoinStale(
+  slot: number,
+  lastTradeSlot: number,
+  staleSlots: number,
+): boolean {
+  return slot - lastTradeSlot >= staleSlots;
+}
+
+/** Inspect the already-computed net flow without mutating the trade window. */
+function isExitFlowDrained(net: bigint, exitFlowLamports: number): boolean {
+  return net < -BigInt(exitFlowLamports);
+}
+
+/** Reject reserves outside the first-entry liquidity window. */
+function isOutsideRealReserveWindow(
+  realSol: bigint,
+  minRealSol: number,
+  maxRealSol: number,
+): boolean {
+  return realSol < BigInt(minRealSol) || realSol > BigInt(maxRealSol);
+}
+
+/** Screen the creator's create-slot buys before inspecting the wider tape. */
+function isOutsideCreatorBuyWindow(
+  devBuy: bigint,
+  minDevBuy: number,
+  maxDevBuy: number,
+): boolean {
+  return devBuy < BigInt(minDevBuy) || devBuy > BigInt(maxDevBuy);
+}
+
+/** Require enough activity while limiting distinct non-creator buyers. */
+function failsTradeBuyerCounts(
+  trades: number,
+  buyers: number,
+  minTrades: number,
+  minBuyers: number,
+  maxBuyers: number,
+): boolean {
+  return trades < minTrades || buyers < minBuyers || buyers > maxBuyers;
+}
+
+/** Check the aggregate sell ratio before the largest individual sell. */
+function exceedsSellCaps(
+  bought: bigint,
+  soldByOthers: bigint,
+  maxSellRatioBps: number,
+  bigSellBps: bigint,
+  maxBigSellBps: number,
+): boolean {
+  if (bought > 0n && soldByOthers * BPS > bought * BigInt(maxSellRatioBps)) return true;
+  return bigSellBps > BigInt(maxBigSellBps);
+}
+
+/** Keep the upper-bound check ahead of the lower-bound check. */
+function isOutsideRunupWindow(
+  runup: bigint,
+  maxRunupBps: number,
+  minRunupBps: number,
+): boolean {
+  return runup > BigInt(maxRunupBps) || runup < BigInt(minRunupBps);
+}
+
+/** Read the existing flow result; pruning remains at the entry decision site. */
+function failsRecentFlowWindow(
+  net: bigint,
+  buyers: number,
+  minFlowLamports: number,
+  minRecentBuyers: number,
+): boolean {
+  return net < BigInt(minFlowLamports) || buyers < minRecentBuyers;
+}
+
 export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   const P = params;
   const coins = new Map<Pubkey, Coin>();
@@ -359,126 +472,142 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
       }
       const k = pieces();
 
-      // Exits first.
-      for (const [mint, pos] of state.positions) {
+      // Exits first: visit positions in insertion order within the order cap.
+      for (const [mint, balance] of state.positions) {
         if (orders.length >= cap) break;
         if (selling.has(mint)) continue;
-        const c = coins.get(mint);
-        let h = held.get(mint);
-        if (h === undefined) {
-          h = { openedSlot: state.slot, txPaid: tx, best: 0n, devSoldAtOpen: c?.devSold ?? false, tookTp1: false };
-          held.set(mint, h);
+
+        // Recover missing holding metadata and prefer batch marks to curve reserves.
+        const coin = coins.get(mint);
+        let position = held.get(mint);
+        if (position === undefined) {
+          position = { openedSlot: state.slot, txPaid: tx, best: 0n, devSoldAtOpen: coin?.devSold ?? false, tookTp1: false };
+          held.set(mint, position);
         }
-        let mk = marks.get(mint);
-        if (mk === undefined) {
-          const cv = state.curves.get(mint);
-          if (cv === undefined) continue;
-          mk = { vq: cv.virtual_quote_reserves, vt: cv.virtual_token_reserves };
+        let mark = marks.get(mint);
+        if (mark === undefined) {
+          const curve = state.curves.get(mint);
+          if (curve === undefined) continue;
+          mark = { vq: curve.virtual_quote_reserves, vt: curve.virtual_token_reserves };
         }
-        const value = sellValue(pos.token_amount, mk.vq, mk.vt) - tx;
-        const basis = pos.cost_lamports + h.txPaid;
-        if (value > h.best) h.best = value;
-        let exit = false;
+        const value = sellValue(balance.token_amount, mark.vq, mark.vt) - tx;
+        const basis = balance.cost_lamports + position.txPaid;
+        if (value > position.best) position.best = value;
+        let shouldExit = false;
+
+        // Try TP1 before full price exits; a partial sell ends this position's checks.
         if (basis > 0n) {
-          if (!h.tookTp1 && value * BPS >= basis * (BPS + BigInt(P.tp1Bps))) {
-            const part = (pos.token_amount * BigInt(P.tp1PartBps)) / BPS;
-            if (part > 0n && part < pos.token_amount) {
-              orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
+          if (!position.tookTp1 && isTakeProfitHit(value, basis, P.tp1Bps)) {
+            const partialTokens = (balance.token_amount * BigInt(P.tp1PartBps)) / BPS;
+            if (partialTokens > 0n && partialTokens < balance.token_amount) {
+              orders.push({ side: 'sell', mint, token_amount: partialTokens, max_slippage_bps: 10_000 });
               selling.add(mint);
-              h.tookTp1 = true;
-              h.best = 0n;
-              if (c !== undefined) c.done = true;
+              position.tookTp1 = true;
+              position.best = 0n;
+              if (coin !== undefined) coin.done = true;
               continue;
             }
           }
-          if (value * BPS >= basis * (BPS + BigInt(P.tpBps))) exit = true;
-          const sl = h.tookTp1 ? BigInt(P.slAfterTp1Bps) : BigInt(P.slBps);
-          if (value * BPS <= basis * (BPS - sl)) exit = true;
-          if (h.best * BPS >= basis * (BPS + BigInt(P.trailArmBps)) && value * BPS <= h.best * (BPS - BigInt(P.trailBps))) exit = true;
+          if (isTakeProfitHit(value, basis, P.tpBps)) shouldExit = true;
+          const stopLossBps = position.tookTp1 ? BigInt(P.slAfterTp1Bps) : BigInt(P.slBps);
+          if (isStopLossHit(value, basis, stopLossBps)) shouldExit = true;
+          if (isTrailingStopHit(value, basis, position.best, P.trailArmBps, P.trailBps)) shouldExit = true;
         }
-        if (state.slot - h.openedSlot >= P.maxHold) exit = true;
-        if (c !== undefined) {
-          if (P.exitOnDevSell && c.devSold && !h.devSoldAtOpen) exit = true;
-          if (state.slot - c.lastTradeSlot >= P.staleSlots) exit = true;
-          if (flow(c, state.slot).net < -BigInt(P.exitFlowLamports)) exit = true;
+
+        // Still check holding time and coin signals after any full price exit.
+        if (isMaxHoldExpired(state.slot, position.openedSlot, P.maxHold)) shouldExit = true;
+        if (coin !== undefined) {
+          if (hasCreatorSoldAfterEntry(P.exitOnDevSell, coin.devSold, position.devSoldAtOpen)) shouldExit = true;
+          if (isCoinStale(state.slot, coin.lastTradeSlot, P.staleSlots)) shouldExit = true;
+          // flow() prunes recent trades: keep this single call last among coin checks.
+          if (isExitFlowDrained(flow(coin, state.slot).net, P.exitFlowLamports)) shouldExit = true;
         }
-        if (!exit) continue;
-        orders.push(...sellOrders(mint, pos.token_amount, k, cap - orders.length));
+        if (!shouldExit) continue;
+
+        // Queue the remaining balance and block further orders while its sell is pending.
+        orders.push(...sellOrders(mint, balance.token_amount, k, cap - orders.length));
         selling.add(mint);
-        if (c !== undefined) c.done = true;
+        if (coin !== undefined) coin.done = true;
       }
 
-      // Entries and adds.
-      let free = state.freeCashLamports() - tx * BigInt(orders.length);
+      // Entries and adds: consider coins in observation order after budgeting exits.
+      let freeCash = state.freeCashLamports() - tx * BigInt(orders.length);
       // Leave room in the reply for the split pieces of an exit next to new buys.
-      let open = state.committedPositionCount();
-      for (const c of coins.values()) {
+      let openPositions = state.committedPositionCount();
+      for (const coin of coins.values()) {
         if (orders.length >= cap) break;
-        if (c.done || c.complete) continue;
-        const age = state.slot - c.createSlot;
-        const isAdd = c.buysSent > 0;
+        if (coin.done || coin.complete) continue;
+
+        // Enforce launch age and position limits before reading the live curve.
+        const age = state.slot - coin.createSlot;
+        const isAdd = coin.buysSent > 0;
         if (!isAdd && age > P.maxAge) {
-          c.done = true;
+          coin.done = true;
           continue;
         }
         if (age < P.minAge) continue;
         if (isAdd) {
-          if (c.buysSent > P.maxAdds) continue;
-          if (!state.positions.has(c.mint) || selling.has(c.mint) || hasPendingBuy(state, c.mint)) continue;
-        } else if (open >= state.hello.caps.max_open_positions) continue;
-        const curve = state.curves.get(c.mint);
+          if (coin.buysSent > P.maxAdds) continue;
+          if (!state.positions.has(coin.mint) || selling.has(coin.mint) || hasPendingBuy(state, coin.mint)) continue;
+        } else if (openPositions >= state.hello.caps.max_open_positions) continue;
+        const curve = state.curves.get(coin.mint);
         if (curve === undefined || curve.complete) continue;
-        if (c.devSold && (P.skipDevSold || isAdd)) {
-          if (!isAdd) c.done = true;
+        if (coin.devSold && (P.skipDevSold || isAdd)) {
+          if (!isAdd) coin.done = true;
           continue;
         }
-        const vq = curve.virtual_quote_reserves;
-        const vt = curve.virtual_token_reserves;
+        const virtualQuoteReserves = curve.virtual_quote_reserves;
+        const virtualTokenReserves = curve.virtual_token_reserves;
         if (isAdd) {
           // A second tranche once the launch has shown it is not an instant dump.
-          if (state.slot - c.lastBuySlot < P.addDelay) continue;
-          if (vq * c.lastBuyVt * BPS < c.lastBuyVq * vt * BigInt(10_000 + P.addStepBps)) continue;
-          if (flow(c, state.slot).net < BigInt(P.addMinFlowLamports)) continue;
-          const maxAdd = state.maxBuyLamports(c.mint);
-          const want = BigInt(P.addLamports);
-          const amount = want < maxAdd ? want : maxAdd;
-          if (amount < minBuy || free < amount + tx * 6n) continue;
-          const add = buyOrders(c.mint, amount, k, cap - orders.length);
-          orders.push(...add);
-          free -= amount + tx * BigInt(add.length);
-          c.buysSent += 1;
-          c.spentSent += amount;
-          c.lastBuyVq = vq;
-          c.lastBuyVt = vt;
-          c.lastBuySlot = state.slot;
+          if (state.slot - coin.lastBuySlot < P.addDelay) continue;
+          if (virtualQuoteReserves * coin.lastBuyVt * BPS < coin.lastBuyVq * virtualTokenReserves * BigInt(10_000 + P.addStepBps)) continue;
+          // Prune recent trades only after the add's delay and price guards pass.
+          if (flow(coin, state.slot).net < BigInt(P.addMinFlowLamports)) continue;
+          const maxAddLamports = state.maxBuyLamports(coin.mint);
+          const desiredAddLamports = BigInt(P.addLamports);
+          const amount = desiredAddLamports < maxAddLamports ? desiredAddLamports : maxAddLamports;
+          if (amount < minBuy || freeCash < amount + tx * 6n) continue;
+          const addOrders = buyOrders(coin.mint, amount, k, cap - orders.length);
+          orders.push(...addOrders);
+          freeCash -= amount + tx * BigInt(addOrders.length);
+          coin.buysSent += 1;
+          coin.spentSent += amount;
+          coin.lastBuyVq = virtualQuoteReserves;
+          coin.lastBuyVt = virtualTokenReserves;
+          coin.lastBuySlot = state.slot;
           continue;
         }
-        // Rug filter.
-        const rq = curve.real_quote_reserves;
-        if (rq < BigInt(P.minRealSol) || rq > BigInt(P.maxRealSol)) continue;
-        if (c.devBuy < BigInt(P.minDevBuy) || c.devBuy > BigInt(P.maxDevBuy)) continue;
-        if (c.trades < P.minTrades || c.buyers.size < P.minBuyers || c.buyers.size > P.maxBuyers) continue;
-        if (c.bought > 0n && c.soldByOthers * BPS > c.bought * BigInt(P.maxSellRatioBps)) continue;
-        if (c.bigSellBps > BigInt(P.maxBigSellBps)) continue;
-        const runup = (vq * c.vt0 * BPS) / (vt * c.vq0);
-        if (runup > BigInt(P.maxRunupBps) || runup < BigInt(P.minRunupBps)) continue;
-        const fl = flow(c, state.slot);
-        if (fl.net < BigInt(P.minFlowLamports) || fl.buyers < P.minRecentBuyers) continue;
-        const room = stake - c.spentSent;
-        if (room < minBuy) continue;
-        const maxBuy = state.maxBuyLamports(c.mint);
-        const amount = room < maxBuy ? room : maxBuy;
+
+        // Rug filter: reject at the first failed group, from liquidity through run-up.
+        const realQuoteReserves = curve.real_quote_reserves;
+        if (isOutsideRealReserveWindow(realQuoteReserves, P.minRealSol, P.maxRealSol)) continue;
+        if (isOutsideCreatorBuyWindow(coin.devBuy, P.minDevBuy, P.maxDevBuy)) continue;
+        if (failsTradeBuyerCounts(coin.trades, coin.buyers.size, P.minTrades, P.minBuyers, P.maxBuyers)) continue;
+        if (exceedsSellCaps(coin.bought, coin.soldByOthers, P.maxSellRatioBps, coin.bigSellBps, P.maxBigSellBps)) continue;
+        const runup = (virtualQuoteReserves * coin.vt0 * BPS) / (virtualTokenReserves * coin.vq0);
+        if (isOutsideRunupWindow(runup, P.maxRunupBps, P.minRunupBps)) continue;
+
+        // Prune the flow window once, only after all preceding entry filters pass.
+        const recentFlow = flow(coin, state.slot);
+        if (failsRecentFlowWindow(recentFlow.net, recentFlow.buyers, P.minFlowLamports, P.minRecentBuyers)) continue;
+
+        // Size the first entry against stake, curve capacity, cash, and fee headroom.
+        const remainingStake = stake - coin.spentSent;
+        if (remainingStake < minBuy) continue;
+        const maxBuyLamports = state.maxBuyLamports(coin.mint);
+        const amount = remainingStake < maxBuyLamports ? remainingStake : maxBuyLamports;
         if (amount < minBuy) continue;
-        if (free < amount + tx * 6n) continue;
-        const buys = buyOrders(c.mint, amount, k, cap - orders.length);
-        orders.push(...buys);
-        free -= amount + tx * BigInt(buys.length);
-        c.buysSent += 1;
-        c.spentSent += amount;
-        c.lastBuyVq = vq;
-        c.lastBuyVt = vt;
-        c.lastBuySlot = state.slot;
-        open += 1;
+        if (freeCash < amount + tx * 6n) continue;
+        const entryOrders = buyOrders(coin.mint, amount, k, cap - orders.length);
+        orders.push(...entryOrders);
+        freeCash -= amount + tx * BigInt(entryOrders.length);
+        coin.buysSent += 1;
+        coin.spentSent += amount;
+        coin.lastBuyVq = virtualQuoteReserves;
+        coin.lastBuyVt = virtualTokenReserves;
+        coin.lastBuySlot = state.slot;
+        openPositions += 1;
       }
       return orders;
     },
